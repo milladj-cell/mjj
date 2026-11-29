@@ -2,7 +2,7 @@ pluginManagement {
     includeBuild("gradle/")
 }
 
-include(":android")
+include(":android:app")
 include(":linux")
 include(":windows")
 include(":shared")
