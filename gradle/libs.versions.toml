@@ -1,0 +1,16 @@
+[versions]
+kotlin = "2.0.0"
+compose = "1.6.1"
+jvm = "21"
+
+[libraries]
+# Shared
+kotlinx-coroutines-swing = "org.jetbrains.kotlinx:kotlinx-coroutines-swing:1.8.0"
+
+# Xray
+xray-windows-amd64 = "com.palazik.xray:xray-windows-amd64:26.10.31"
+
+[plugins]
+jvm = "org.jetbrains.kotlin.jvm:2.0.0"
+android-lib = "com.android.library:8.4.1"
+compose = "org.jetbrains.compose:1.6.1"

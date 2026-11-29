@@ -1,0 +1,563 @@
+package com.palazik.vpn.ui.viewmodel
+
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ApplicationInfo
+import android.content.pm.PackageManager
+import android.net.VpnService
+import androidx.activity.result.ActivityResultLauncher
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import com.palazik.vpn.data.model.*
+import com.palazik.vpn.data.codec.ProfileCodec
+import com.palazik.vpn.data.repository.ProfileRepository
+import com.palazik.vpn.data.repository.SubscriptionUpdateScheduler
+import com.palazik.vpn.data.repository.UpdateInfo
+import com.palazik.vpn.service.XrayConfigBuilder
+import com.palazik.vpn.service.palazikVpnService
+import com.palazik.vpn.data.model.DesignSystem
+import com.palazik.vpn.ui.theme.AppTheme
+import com.palazik.vpn.ui.theme.DarkModePreference
+import com.palazik.vpn.ui.locale.AppLanguage
+import com.palazik.vpn.ui.locale.LocaleHelper
+import dagger.hilt.android.lifecycle.HiltViewModel
+import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.launch
+import javax.inject.Inject
+
+data class UiState(
+    val vpnState: VpnState                = VpnState.DISCONNECTED,
+    val activeProfile: VpnProfile?        = null,
+    val profiles: List<VpnProfile>        = emptyList(),
+    val subscriptions: List<Subscription> = emptyList(),
+    val appTheme: AppTheme                = AppTheme.CYBER,
+    val darkMode: DarkModePreference      = DarkModePreference.SYSTEM,
+    val designSystem: DesignSystem        = DesignSystem.MD3,
+    val language: AppLanguage             = AppLanguage.ENGLISH,
+    val pingMode: PingMode                = PingMode.TCP,
+    val settings: AppSettings             = AppSettings(),
+    val installedApps: List<InstalledApp>  = emptyList(),
+    val lastError: String?                = null,
+    val snackMessage: String?             = null,
+    val snackActionLabel: String?         = null,
+    val shareLink: String?                = null,
+    val isUpdatingSubscriptions: Boolean  = false,
+    val updatingSubscriptionIds: Set<String> = emptySet(),
+    val checkingUpdate: Boolean           = false,
+    val updateAvailable: UpdateInfo?      = null,
+    val isSelectionMode: Boolean = false,
+    val selectedProfileIds: Set<String> = emptySet(),
+    val pingProgress: Pair<Int, Int>? = null,
+)
+
+private const val THEME_PREFS       = "palazik_theme"
+private const val KEY_THEME         = "app_theme"
+private const val KEY_DARKMODE      = "dark_mode"
+private const val KEY_DESIGN_SYSTEM = "design_system"
+
+@HiltViewModel
+class MainViewModel @Inject constructor(
+    @ApplicationContext private val context: Context,
+    private val repo: ProfileRepository,
+) : ViewModel() {
+
+    private val themePrefs = context.getSharedPreferences(THEME_PREFS, Context.MODE_PRIVATE)
+    private var deletedProfile: VpnProfile? = null
+
+    private val _ui = MutableStateFlow(UiState())
+    val ui: StateFlow<UiState> = _ui.asStateFlow()
+
+    val bytesIn:        StateFlow<Long>         = palazikVpnService.bytesIn
+    val bytesOut:       StateFlow<Long>         = palazikVpnService.bytesOut
+    val connectedSince: StateFlow<Long>         = palazikVpnService.connectedSince
+    val diagnostics:    StateFlow<List<String>> = palazikVpnService.diagnostics
+
+    init {
+        val savedTheme  = themePrefs.getString(KEY_THEME,         AppTheme.CYBER.name)
+        val savedDark   = themePrefs.getString(KEY_DARKMODE,      DarkModePreference.SYSTEM.name)
+        val savedDesign = themePrefs.getString(KEY_DESIGN_SYSTEM, DesignSystem.MD3.name)
+        _ui.update { it.copy(
+            appTheme     = runCatching { AppTheme.valueOf(savedTheme ?: "") }.getOrDefault(AppTheme.CYBER),
+            darkMode     = runCatching { DarkModePreference.valueOf(savedDark ?: "") }.getOrDefault(DarkModePreference.SYSTEM),
+            designSystem = runCatching { DesignSystem.valueOf(savedDesign ?: "") }.getOrDefault(DesignSystem.MD3),
+            language     = LocaleHelper.savedLanguage(context),
+        ) }
+
+        viewModelScope.launch {
+            repo.profiles.collect { profiles ->
+                _ui.update { it.copy(
+                    profiles      = profiles,
+                    activeProfile = profiles.firstOrNull { p -> p.isActive },
+                ) }
+            }
+        }
+        viewModelScope.launch {
+            repo.subscriptions.collect { subs ->
+                _ui.update { it.copy(subscriptions = subs) }
+            }
+        }
+        viewModelScope.launch {
+            repo.pingMode.collect { mode ->
+                _ui.update { it.copy(pingMode = mode) }
+            }
+        }
+        viewModelScope.launch {
+            repo.settings.collect { settings ->
+                _ui.update { it.copy(settings = settings) }
+            }
+        }
+
+        viewModelScope.launch {
+            palazikVpnService.connectionState.collect { svcState ->
+                _ui.update { it.copy(vpnState = when (svcState) {
+                    palazikVpnService.ServiceState.RUNNING  -> VpnState.CONNECTED
+                    palazikVpnService.ServiceState.STARTING -> VpnState.CONNECTING
+                    palazikVpnService.ServiceState.STOPPING -> VpnState.DISCONNECTING
+                    palazikVpnService.ServiceState.STOPPED  -> VpnState.DISCONNECTED
+                    palazikVpnService.ServiceState.ERROR    -> VpnState.ERROR
+                }) }
+            }
+        }
+        viewModelScope.launch { palazikVpnService.lastError.collect { error -> _ui.update { it.copy(lastError = error) } } }
+        loadInstalledApps()
+    }
+
+    fun prepareVpn(): Intent? = VpnService.prepare(context)
+
+    fun connect() {
+        val profile = _ui.value.activeProfile ?: run { snack("Select a profile first"); return }
+        palazikVpnService.activeProfile = profile
+        context.startForegroundService(
+            Intent(context, palazikVpnService::class.java).apply {
+                action = palazikVpnService.ACTION_START
+                putExtra(palazikVpnService.EXTRA_PROFILE, profile.id)
+            }
+        )
+    }
+
+    fun disconnect() {
+        context.startService(
+            Intent(context, palazikVpnService::class.java).apply {
+                action = palazikVpnService.ACTION_STOP
+            }
+        )
+    }
+
+    fun toggleVpn(permLauncher: ActivityResultLauncher<Intent>) {
+        when (_ui.value.vpnState) {
+            VpnState.CONNECTED, VpnState.CONNECTING -> disconnect()
+            else -> {
+                val prepare = prepareVpn()
+                if (prepare != null) permLauncher.launch(prepare) else connect()
+            }
+        }
+    }
+
+    fun importProfileFromLink(raw: String) {
+        val profile = ProfileCodec.decode(raw)
+        if (profile != null) {
+            val errors = ProfileValidator.validate(profile)
+            if (errors.isNotEmpty()) {
+                snack(errors.first())
+                return
+            }
+            repo.addProfile(profile)
+            snack("Profile \"${profile.name}\" imported")
+        } else {
+            snack("Could not parse link")
+        }
+    }
+
+    fun addManualProfile(profile: VpnProfile): Boolean {
+        val errors = ProfileValidator.validate(profile)
+        if (errors.isNotEmpty()) {
+            snack(errors.first())
+            return false
+        }
+        repo.addProfile(profile)
+        snack("Profile \"${profile.name}\" added")
+        return true
+    }
+
+    fun updateProfile(profile: VpnProfile): Boolean {
+        val errors = ProfileValidator.validate(profile)
+        if (errors.isNotEmpty()) {
+            snack(errors.first())
+            return false
+        }
+        repo.updateProfile(profile)
+        if (palazikVpnService.activeProfile?.id == profile.id) {
+            palazikVpnService.activeProfile = profile
+        }
+        snack("Profile \"${profile.name}\" updated")
+        return true
+    }
+
+    fun removeProfile(id: String) {
+        val profile = _ui.value.profiles.firstOrNull { it.id == id }
+        deletedProfile = profile
+        if (profile?.id == palazikVpnService.activeProfile?.id) {
+            disconnect()
+            palazikVpnService.activeProfile = null
+        }
+        repo.removeProfile(id)
+        snack("Profile deleted", "Undo")
+    }
+
+    fun toggleSelection(id: String) {
+        _ui.update { state ->
+            val newSelection = if (state.selectedProfileIds.contains(id)) {
+                state.selectedProfileIds - id
+            } else {
+                state.selectedProfileIds + id
+            }
+            state.copy(
+                selectedProfileIds = newSelection,
+                isSelectionMode = newSelection.isNotEmpty()
+            )
+        }
+    }
+
+    fun clearSelection() {
+        _ui.update { it.copy(selectedProfileIds = emptySet(), isSelectionMode = false) }
+    }
+
+    fun selectAllVisible(visibleIds: List<String>) {
+        _ui.update { it.copy(selectedProfileIds = visibleIds.toSet(), isSelectionMode = true) }
+    }
+
+    fun deleteSelectedProfiles() {
+        val idsToDelete = _ui.value.selectedProfileIds
+        if (idsToDelete.isNotEmpty()) {
+            if (_ui.value.activeProfile?.id in idsToDelete) {
+                disconnect()
+                palazikVpnService.activeProfile = null
+            }
+            viewModelScope.launch {
+                repo.removeProfiles(idsToDelete)
+                _ui.update { it.copy(selectedProfileIds = emptySet(), isSelectionMode = false) }
+                snack("${idsToDelete.size} profiles deleted")
+            }
+        }
+    }
+
+    fun deleteFailedProfiles() {
+        val failedIds = _ui.value.profiles
+            .filter { it.latencyMs == -1L && it.lastTested > 0L }
+            .map { it.id }
+            .toSet()
+            
+        if (failedIds.isNotEmpty()) {
+            if (_ui.value.activeProfile?.id in failedIds) {
+                disconnect()
+                palazikVpnService.activeProfile = null
+            }
+            repo.removeProfiles(failedIds)
+            snack("Deleted ${failedIds.size} failed profiles")
+        } else {
+            snack("No failed profiles found")
+        }
+    }
+
+    fun undoSnackAction() {
+        deletedProfile?.let {
+            repo.addProfile(it)
+            snack("Profile restored")
+        }
+        deletedProfile = null
+    }
+
+    // ⚠️ این تابع تغییر کرد تا قطع و وصل خودکار انجام شود
+    fun selectProfile(id: String) {
+        val currentState = _ui.value.vpnState
+        val isConnected = currentState == VpnState.CONNECTED || currentState == VpnState.CONNECTING
+
+        if (isConnected) {
+            repo.setActiveProfile(id)
+            palazikVpnService.activeProfile = repo.profiles.value.firstOrNull { it.id == id }
+            disconnect()
+            snack("Switching profile...")
+            
+            viewModelScope.launch {
+                var attempts = 0
+                while (_ui.value.vpnState != VpnState.DISCONNECTED && 
+                       _ui.value.vpnState != VpnState.ERROR && 
+                       attempts < 50) {
+                    kotlinx.coroutines.delay(100)
+                    attempts++
+                }
+                connect()
+            }
+        } else {
+            repo.setActiveProfile(id)
+            palazikVpnService.activeProfile = repo.profiles.value.firstOrNull { it.id == id }
+        }
+    }
+
+    fun duplicateProfile(profile: VpnProfile) {
+        val copy = profile.copy(
+            id = java.util.UUID.randomUUID().toString(),
+            name = "${profile.name} Copy",
+            isActive = false,
+            latencyMs = -1L,
+            addedAt = System.currentTimeMillis(),
+        )
+        repo.addProfile(copy)
+        snack("Profile duplicated")
+    }
+
+    fun generateShareLink() {
+        val profile = _ui.value.activeProfile ?: run { snack("No active profile"); return }
+        _ui.update { it.copy(shareLink = ProfileCodec.encodeMj(profile)) }
+    }
+
+    fun generateNativeLink(profile: VpnProfile) {
+        _ui.update { it.copy(shareLink = ProfileCodec.encodeNative(profile)) }
+    }
+
+    fun generateJsonConfig(profile: VpnProfile) {
+        _ui.update { it.copy(shareLink = XrayConfigBuilder.build(profile, _ui.value.settings)) }
+    }
+
+    fun clearShareLink() = _ui.update { it.copy(shareLink = null) }
+
+    fun exportProfilesText(): String = repo.exportProfilesText()
+
+    fun importProfilesText(body: String) {
+        val added = repo.importProfilesText(body)
+        syncServiceActiveProfile()
+        snack(if (added > 0) "Imported $added profiles" else "No new profiles found")
+    }
+
+    fun pingProfile(profile: VpnProfile) {
+        viewModelScope.launch {
+            if (_ui.value.pingMode == PingMode.HTTP) {
+                if (_ui.value.vpnState != VpnState.CONNECTED) {
+                    snack("Connect VPN first for HTTP ping")
+                    return@launch
+                }
+                if (profile.id != _ui.value.activeProfile?.id) {
+                    snack("HTTP ping measures the active profile only — use TCP or REAL mode to test others")
+                    return@launch
+                }
+            }
+            snack("Pinging ${profile.name}…")
+            val ms = repo.pingProfile(profile)
+            snack(if (ms >= 0) "${profile.name}: ${ms}ms" else "${profile.name}: timeout")
+        }
+    }
+
+    // ⚠️ برگرداندن کد اصلی و سریع (Parallel) به همراه قابلیت نمایش درصد پیشرفت
+    fun pingAll() {
+        viewModelScope.launch {
+            val profilesToPing = _ui.value.profiles
+            if (profilesToPing.isEmpty()) return@launch
+            
+            _ui.update { it.copy(pingProgress = 0 to profilesToPing.size) }
+            
+            repo.pingProfiles(profilesToPing) { completed, total ->
+                _ui.update { it.copy(pingProgress = completed to total) }
+            }
+            
+            _ui.update { it.copy(pingProgress = null) }
+            snack("Ping complete")
+        }
+    }
+
+    fun addSubscription(name: String, url: String) {
+        val sub = Subscription(name = name, url = url)
+        repo.addSubscription(sub)
+        viewModelScope.launch {
+            _ui.update { it.copy(isUpdatingSubscriptions = true) }
+            repo.updateSubscription(sub).fold(
+                onSuccess = { count -> snack("Loaded $count profiles from \"$name\"") },
+                onFailure = {
+                    repo.removeSubscription(sub.id)
+                    snack("Failed to fetch subscription")
+                },
+            )
+            syncServiceActiveProfile()
+            SubscriptionUpdateScheduler.sync(context, _ui.value.settings)
+            _ui.update { it.copy(isUpdatingSubscriptions = false) }
+        }
+    }
+
+    fun removeSubscription(id: String) {
+        if (_ui.value.profiles.any { it.subscriptionId == id && it.id == palazikVpnService.activeProfile?.id }) {
+            disconnect()
+            palazikVpnService.activeProfile = null
+        }
+        repo.removeSubscription(id)
+    }
+
+    fun updateSubscription(sub: Subscription) {
+        viewModelScope.launch {
+            _ui.update { it.copy(updatingSubscriptionIds = it.updatingSubscriptionIds + sub.id) }
+            snack("Updating \"${sub.name}\"…")
+            repo.updateSubscription(sub).fold(
+                onSuccess = { count ->
+                    syncServiceActiveProfile()
+                    snack("Updated: $count profiles")
+                },
+                onFailure = { snack("Update failed") },
+            )
+            _ui.update { it.copy(updatingSubscriptionIds = it.updatingSubscriptionIds - sub.id) }
+        }
+    }
+
+    fun chooseBestProfileForSubscription(sub: Subscription) {
+        viewModelScope.launch {
+            if (_ui.value.vpnState != VpnState.DISCONNECTED && _ui.value.vpnState != VpnState.ERROR) {
+                snack("Disconnect before switching profiles")
+                return@launch
+            }
+            val candidates = _ui.value.profiles.filter { it.subscriptionId == sub.id }
+            if (candidates.isEmpty()) {
+                snack("No profiles in \"${sub.name}\"")
+                return@launch
+            }
+            _ui.update { it.copy(updatingSubscriptionIds = it.updatingSubscriptionIds + sub.id) }
+            try {
+                snack("Testing \"${sub.name}\" profiles…")
+                repo.pingProfiles(candidates)
+                val best = repo.profiles.value
+                    .filter { it.subscriptionId == sub.id && it.latencyMs >= 0 }
+                    .minByOrNull { it.latencyMs }
+                if (best != null) {
+                    selectProfile(best.id)
+                    snack("Best profile selected: ${best.latencyMs}ms")
+                } else {
+                    snack("All profiles timed out")
+                }
+            } finally {
+                _ui.update { it.copy(updatingSubscriptionIds = it.updatingSubscriptionIds - sub.id) }
+            }
+        }
+    }
+
+    fun updateAllSubscriptions() {
+        viewModelScope.launch {
+            _ui.update { it.copy(isUpdatingSubscriptions = true) }
+            snack("Updating all subscriptions…")
+            val results = repo.updateAllSubscriptions()
+            syncServiceActiveProfile()
+            val failed = results.count { it.isFailure }
+            val updated = results.sumOf { it.getOrDefault(0) }
+            snack(if (failed == 0) "Updated $updated profiles" else "Updated $updated profiles, $failed failed")
+            _ui.update { it.copy(isUpdatingSubscriptions = false) }
+        }
+    }
+
+    fun setAppTheme(theme: AppTheme) {
+        _ui.update { it.copy(appTheme = theme) }
+        themePrefs.edit().putString(KEY_THEME, theme.name).apply()
+    }
+
+    fun setDarkMode(pref: DarkModePreference) {
+        _ui.update { it.copy(darkMode = pref) }
+        themePrefs.edit().putString(KEY_DARKMODE, pref.name).apply()
+    }
+
+    fun setDesignSystem(design: DesignSystem) {
+        _ui.update { it.copy(designSystem = design) }
+        themePrefs.edit().putString(KEY_DESIGN_SYSTEM, design.name).apply()
+    }
+
+    fun setLanguage(language: AppLanguage) {
+        _ui.update { it.copy(language = language) }
+        LocaleHelper.persistLanguage(context, language)
+    }
+
+    fun setPingMode(mode: PingMode) = repo.setPingMode(mode)
+
+    fun updateAppSettings(settings: AppSettings) {
+        repo.updateSettings(settings)
+        SubscriptionUpdateScheduler.sync(context, repo.settings.value)
+    }
+
+    fun generateWarpProfile() {
+        viewModelScope.launch {
+            snack("Setting up Cloudflare WARP…")
+            repo.provisionWarp().fold(
+                onSuccess = { snack("WARP profile added") },
+                onFailure = { snack(it.message ?: "WARP setup failed") },
+            )
+        }
+    }
+
+    fun checkForUpdate() {
+        viewModelScope.launch {
+            _ui.update { it.copy(checkingUpdate = true) }
+            val current = runCatching {
+                context.packageManager.getPackageInfo(context.packageName, 0).versionName
+            }.getOrNull().orEmpty()
+            repo.checkForUpdate(current).fold(
+                onSuccess = { info ->
+                    if (info != null) _ui.update { it.copy(updateAvailable = info) }
+                    else snack("You're on the latest version")
+                },
+                onFailure = { snack("Update check failed") },
+            )
+            _ui.update { it.copy(checkingUpdate = false) }
+        }
+    }
+
+    fun dismissUpdate() = _ui.update { it.copy(updateAvailable = null) }
+
+    fun updateGeoFiles() {
+        viewModelScope.launch {
+            snack("Downloading geo files…")
+            repo.updateGeoFiles().fold(
+                onSuccess = { count -> snack("Updated $count geo file(s) — reconnect to apply") },
+                onFailure = { snack(it.message ?: "Geo update failed") },
+            )
+        }
+    }
+
+    private fun syncServiceActiveProfile() {
+        palazikVpnService.activeProfile?.let { active ->
+            palazikVpnService.activeProfile = repo.profiles.value.firstOrNull { it.id == active.id }
+                ?: repo.getActiveProfile()
+        }
+    }
+
+    private fun loadInstalledApps() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val pm = context.packageManager
+            val self = context.packageName
+            val candidates = LinkedHashMap<String, ApplicationInfo>()
+
+            runCatching { pm.getInstalledApplications(PackageManager.MATCH_DISABLED_COMPONENTS) }
+                .getOrDefault(emptyList())
+                .forEach { app ->
+                    if (app.enabled && app.packageName != self) candidates.putIfAbsent(app.packageName, app)
+                }
+
+            val launcherIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+            pm.queryIntentActivities(launcherIntent, PackageManager.MATCH_DEFAULT_ONLY)
+                .forEach { resolve ->
+                    val app = resolve.activityInfo?.applicationInfo ?: return@forEach
+                    if (app.packageName != self) candidates.putIfAbsent(app.packageName, app)
+                }
+
+            val apps = candidates.values
+                .map { app -> InstalledApp(app.loadLabel(pm).toString().ifBlank { app.packageName }, app.packageName) }
+                .sortedBy { it.label.lowercase() }
+
+            _ui.update { it.copy(installedApps = apps) }
+        }
+    }
+
+    private fun snack(msg: String, action: String? = null) =
+        _ui.update { it.copy(snackMessage = msg, snackActionLabel = action) }
+
+    fun showSnack(message: String) = snack(message)
+
+    fun clearSnack() = _ui.update { it.copy(snackMessage = null, snackActionLabel = null) }
+
+    fun clearDiagnostics() {
+        palazikVpnService.clearDiagnostics()
+    }
+}
