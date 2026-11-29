@@ -26,6 +26,11 @@ jobs:
           distribution: 'temurin'
           cache: gradle
 
+      - name: Regenerate Gradle wrapper
+        run: |
+          gradle wrapper --gradle-version=9.4.1
+          chmod +x gradlew
+
       - name: Build Windows App (Distribution)
         run: ./gradlew :windows:packageDmg :windows:packageMsi :windows:packageExe --no-daemon
 
