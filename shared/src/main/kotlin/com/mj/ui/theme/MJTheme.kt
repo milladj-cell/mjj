@@ -1,31 +1,31 @@
-// TODO: Migrate Android theme code here
-@file:OptIn(org.jetbrains.compose.resources.ExperimentalResourceApi::class)
-
 package com.mj.ui.theme
 
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.CompositionLocalProvider
-import androidx.compose.runtime.ReadOnlyComposable
-import androidx.compose.runtime.compositionLocalOf
-import androidx.compose.runtime.remember
 import androidx.compose.ui.graphics.Color
 
-val LocalColors = compositionLocalOf<Colors> { error("No Colors provided") }
-
-data class Colors(
-    val primary: Color,
-    val onPrimary: Color,
-    // Add other colors
-)
-
-@Composable
-fun MJTheme(content: @Composable () -> Unit) {
-    val colors = remember {
-        Colors(
-            primary = Color(0xFF6200EE),
-            onPrimary = Color(0xFFFFFFFF),
-        )
+// Simplified theme for cross-platform
+object MJTheme {
+    val colors = object {
+        val primary = Color(0xFF6200EE)
+        val onPrimary = Color(0xFFFFFFFF)
+        val surface = Color(0xFFFFFFFF)
+        val background = Color(0xFFF5F5F5)
+        val onSurface = Color(0xFF1C1B1F)
     }
 
-    CompositionLocalProvider(LocalColors provides colors, content = content)
+    @Composable
+    fun Theme(content: @Composable () -> Unit) {
+        MaterialTheme(
+            colorScheme = androidx.compose.material3.lightColorScheme(
+                primary = colors.primary,
+                onPrimary = colors.onPrimary,
+                surface = colors.surface,
+                background = colors.background,
+                onSurface = colors.onSurface
+            )
+        ) {
+            content()
+        }
+    }
 }
